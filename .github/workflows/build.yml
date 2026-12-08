@@ -1,0 +1,118 @@
+name: Build Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Source ref (commit SHA, tag, or branch)"
+        required: true
+        default: "main"
+      env:
+        description: "Target environment"
+        type: choice
+        options:
+          - prod
+          - uat
+        default: prod
+      targets:
+        description: "Comma-separated build targets or 'all'"
+        required: false
+        default: "all"
+      deploy:
+        description: "Deploy after build?"
+        type: boolean
+        required: false
+        default: true
+
+jobs:
+  run:
+    name: Build & Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.GIT_PULL_TOKEN }}
+          lfs: true
+
+      - name: Setup package manager
+        uses: pnpm/action-setup@v6
+
+      - name: Detect Node pin
+        id: node_pin
+        run: |
+          if [[ -f .node-version ]]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node (pinned)
+        if: steps.node_pin.outputs.present == 'true'
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: '.node-version'
+          cache: 'pnpm'
+
+      - name: Setup Node (fallback)
+        if: steps.node_pin.outputs.present != 'true'
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Restore build cache
+        uses: actions/cache@v4
+        with:
+          path: .turbo
+          key: build-cache-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.run_id }}
+          restore-keys: |
+            build-cache-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+            build-cache-${{ runner.os }}-
+
+      - name: Setup transport
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+        run: |
+          if [[ -z "$DEPLOY_SSH_KEY" || -z "$DEPLOY_HOST" || -z "$DEPLOY_USER" ]]; then
+            echo "transport secrets not configured; skipping transport setup"
+            exit 0
+          fi
+          umask 077
+          printf "%s\n" "$DEPLOY_SSH_KEY" > /tmp/deploy.key
+          chmod 600 /tmp/deploy.key
+          mkdir -p ~/.ssh
+          cat >> ~/.ssh/config <<SSH
+          Host deploy-target
+            HostName ${DEPLOY_HOST}
+            User ${DEPLOY_USER}
+            IdentityFile /tmp/deploy.key
+            StrictHostKeyChecking accept-new
+            ConnectTimeout 10
+            ServerAliveInterval 15
+            ControlMaster auto
+            ControlPath /tmp/ssh-mux-%r@%h:%p
+            ControlPersist 120s
+          SSH
+
+      - name: Execute release pipeline
+        env:
+          DEPLOY_ENV: ${{ inputs.env }}
+          APPS_CSV: ${{ inputs.targets }}
+          DO_DEPLOY: ${{ inputs.deploy }}
+          TURBO_CACHE_DIR: .turbo
+          CI_RUN_ID: ${{ github.run_id }}
+          DEPLOY_SSH_TARGET: deploy-target
+        run: bash scripts/ci/external-release.sh
+
+      - name: Cleanup transport
+        if: ${{ always() }}
+        run: |
+          ssh -O exit deploy-target 2>/dev/null || true
+          rm -f /tmp/deploy.key /tmp/ssh-mux-*

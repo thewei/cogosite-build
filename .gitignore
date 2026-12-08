@@ -1,0 +1,4 @@
+# Agent guidance is intentionally version-controlled in this repository.
+!AGENTS.md
+!CLAUDE.md
+!.github/workflows/CLAUDE.md
